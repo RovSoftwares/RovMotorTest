@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/RovMotorTest.App/RovMotorTest.App.csproj" />
+    <Project Path="src/RovMotorTest.Core/RovMotorTest.Core.csproj" />
+    <Project Path="src/RovMotorTest.Infrastructure/RovMotorTest.Infrastructure.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/RovMotorTest.Tests/RovMotorTest.Tests.csproj" />
+  </Folder>
+</Solution>
