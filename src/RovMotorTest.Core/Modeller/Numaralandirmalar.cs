@@ -3,12 +3,14 @@ namespace RovMotorTest.Core.Modeller;
 public enum BaglantiTuru
 {
     Udp,
+    Tcp,
     Seri
 }
 
 public enum KomutYontemi
 {
     DoMotorTest,
+    DoMotorTestPwm,
     RcKanallari
 }
 

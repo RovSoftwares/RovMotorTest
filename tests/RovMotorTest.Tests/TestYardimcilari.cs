@@ -14,6 +14,46 @@ internal sealed class SahteSaat
     public void Ilerlet(int milisaniye) => Simdi = Simdi.AddMilliseconds(milisaniye);
 }
 
+internal sealed class EskiTelemetriAraci : IAracBaglantisi
+{
+    private readonly IAracBaglantisi _ic;
+    private readonly TimeSpan _gecikme;
+
+    public EskiTelemetriAraci(IAracBaglantisi ic, TimeSpan gecikme)
+    {
+        _ic = ic;
+        _gecikme = gecikme;
+        _ic.DurumDegisti += (_, durum) => DurumDegisti?.Invoke(this, durum);
+        _ic.TelemetriGeldi += (_, telemetri) =>
+            TelemetriGeldi?.Invoke(this, telemetri with { Zaman = telemetri.Zaman - _gecikme });
+        _ic.HataOlustu += (_, mesaj) => HataOlustu?.Invoke(this, mesaj);
+    }
+
+    public string Ad => _ic.Ad;
+
+    public BaglantiDurumu Durum => _ic.Durum;
+
+    public event EventHandler<BaglantiDurumu>? DurumDegisti;
+
+    public event EventHandler<MotorTelemetri>? TelemetriGeldi;
+
+    public event EventHandler<string>? HataOlustu;
+
+    public void Baslat() => _ic.Baslat();
+
+    public void Durdur() => _ic.Durdur();
+
+    public void AyarlariGuncelle(TestAyarlari ayarlar) => _ic.AyarlariGuncelle(ayarlar);
+
+    public void KomutGonder(IReadOnlyList<MotorKomutu> komutlar) => _ic.KomutGonder(komutlar);
+
+    public void AcilNotrle() => _ic.AcilNotrle();
+
+    public void Tick(DateTimeOffset simdi) => _ic.Tick(simdi);
+
+    public void Dispose() => _ic.Dispose();
+}
+
 internal static class TestKurulum
 {
     public static (

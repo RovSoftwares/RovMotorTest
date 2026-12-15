@@ -3,6 +3,7 @@
   <ItemGroup>
     <ProjectReference Include="..\RovMotorTest.Core\RovMotorTest.Core.csproj" />
     <ProjectReference Include="..\RovMotorTest.Infrastructure\RovMotorTest.Infrastructure.csproj" />
+    <EmbeddedResource Include="..\..\icon.ico" LogicalName="RovMotorTest.App.icon.ico" />
   </ItemGroup>
 
   <PropertyGroup>
@@ -11,6 +12,7 @@
     <Nullable>enable</Nullable>
     <UseWindowsForms>true</UseWindowsForms>
     <ImplicitUsings>enable</ImplicitUsings>
+    <ApplicationIcon>..\..\icon.ico</ApplicationIcon>
   </PropertyGroup>
 
 </Project>

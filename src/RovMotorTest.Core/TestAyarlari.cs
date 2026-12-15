@@ -13,6 +13,8 @@ public sealed class TestAyarlari
 
     public int UdpYerelPort { get; set; } = 14550;
 
+    public int TcpPort { get; set; } = 5760;
+
     public string ComPort { get; set; } = "COM3";
 
     public int BaudRate { get; set; } = 57600;
@@ -90,12 +92,16 @@ public sealed class TestAyarlari
             IpAdresi = IpAdresi,
             UdpPort = UdpPort,
             UdpYerelPort = UdpYerelPort,
+            TcpPort = TcpPort,
             ComPort = ComPort,
             BaudRate = BaudRate,
             KomutYontemi = KomutYontemi,
             HedefSistem = HedefSistem,
             HedefBilesen = HedefBilesen,
-            Motorlar = Motorlar?.Select(m => m.Kopyala()).ToList() ?? VarsayilanMotorlar(),
+            Motorlar = Motorlar?
+                .Where(m => m is not null)
+                .Select(m => m.Kopyala())
+                .ToList() ?? VarsayilanMotorlar(),
             RampaHiziYuzdeSaniye = RampaHiziYuzdeSaniye,
             KomutGonderimHz = KomutGonderimHz,
             PwmNotrUs = PwmNotrUs,
@@ -119,21 +125,28 @@ public sealed class TestAyarlari
     {
         var hatalar = new List<string>();
 
-        if (BaglantiTuru == BaglantiTuru.Udp)
+        if (BaglantiTuru is BaglantiTuru.Udp or BaglantiTuru.Tcp)
         {
-            if (!IPAddress.TryParse(IpAdresi, out _))
+            if (!GecerliAgAdresiMi(IpAdresi, BaglantiTuru == BaglantiTuru.Tcp))
             {
-                hatalar.Add("Geçerli bir UDP IP adresi girin.");
+                hatalar.Add("Geçerli bir IP adresi veya yerel alan adı (ör. 192.168.2.2 veya jetson.local) girin.");
             }
 
-            if (UdpPort is < 1 or > 65535)
+            if (BaglantiTuru == BaglantiTuru.Udp)
             {
-                hatalar.Add("UDP hedef portu 1-65535 arasında olmalıdır.");
-            }
+                if (UdpPort is < 1 or > 65535)
+                {
+                    hatalar.Add("UDP hedef portu 1-65535 arasında olmalıdır.");
+                }
 
-            if (UdpYerelPort is < 1 or > 65535)
+                if (UdpYerelPort is < 1 or > 65535)
+                {
+                    hatalar.Add("UDP yerel portu 1-65535 arasında olmalıdır.");
+                }
+            }
+            else if (TcpPort is < 1 or > 65535)
             {
-                hatalar.Add("UDP yerel portu 1-65535 arasında olmalıdır.");
+                hatalar.Add("TCP portu 1-65535 arasında olmalıdır.");
             }
         }
         else
@@ -149,7 +162,7 @@ public sealed class TestAyarlari
             }
         }
 
-        if (Motorlar is null || Motorlar.Count != 2)
+        if (Motorlar is null || Motorlar.Count != 2 || Motorlar.Any(m => m is null))
         {
             hatalar.Add("Tam olarak 2 motor tanımlı olmalıdır.");
         }
@@ -239,7 +252,9 @@ public sealed class TestAyarlari
             hatalar.Add("Maksimum voltaj, minimum voltajdan büyük ve 200 V'tan küçük olmalıdır.");
         }
 
-        if (OtomatikTest?.Adimlar is null || OtomatikTest.Adimlar.Count == 0)
+        if (OtomatikTest?.Adimlar is null ||
+            OtomatikTest.Adimlar.Count == 0 ||
+            OtomatikTest.Adimlar.Any(a => a is null))
         {
             hatalar.Add("Otomatik test en az bir adım içermelidir.");
         }
@@ -259,10 +274,11 @@ public sealed class TestAyarlari
         IpAdresi = string.IsNullOrWhiteSpace(IpAdresi) ? "192.168.2.2" : IpAdresi.Trim();
         UdpPort = Math.Clamp(UdpPort, 1, 65535);
         UdpYerelPort = Math.Clamp(UdpYerelPort, 1, 65535);
+        TcpPort = Math.Clamp(TcpPort, 1, 65535);
         ComPort = string.IsNullOrWhiteSpace(ComPort) ? "COM3" : ComPort.Trim();
         BaudRate = Math.Clamp(BaudRate, 1200, 921600);
-        HedefSistem = Math.Clamp(HedefSistem, 1, 255);
-        HedefBilesen = Math.Clamp(HedefBilesen, 1, 255);
+        HedefSistem = Math.Clamp(HedefSistem, 0, 255);
+        HedefBilesen = Math.Clamp(HedefBilesen, 0, 255);
 
         Motorlar ??= VarsayilanMotorlar();
         var temizMotorlar = new List<MotorAyar>();
@@ -320,5 +336,31 @@ public sealed class TestAyarlari
         OtomatikTest.NormalizeEt();
         Saglik ??= new SaglikAyarlari();
         Saglik.NormalizeEt();
+    }
+
+    private static bool GecerliAgAdresiMi(string? adres, bool tcp)
+    {
+        if (string.IsNullOrWhiteSpace(adres))
+        {
+            return false;
+        }
+
+        var temiz = adres.Trim();
+        if (IPAddress.TryParse(temiz, out var ip))
+        {
+            if (tcp && (IPAddress.Any.Equals(ip) || IPAddress.Broadcast.Equals(ip)))
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        if (string.Equals(temiz, "localhost", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return temiz.Contains('.') && Uri.CheckHostName(temiz) == UriHostNameType.Dns;
     }
 }

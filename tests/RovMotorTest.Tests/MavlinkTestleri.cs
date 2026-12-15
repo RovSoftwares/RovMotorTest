@@ -134,11 +134,11 @@ public sealed class MavlinkTestleri
     public void ServoOutputRaw_OnAltıKanal_Ayristirilir()
     {
         var yuk = new byte[37];
-        BinaryPrimitives.WriteUInt16LittleEndian(yuk.AsSpan(0), 1500);
-        BinaryPrimitives.WriteUInt16LittleEndian(yuk.AsSpan(2), 1600);
+        BinaryPrimitives.WriteUInt32LittleEndian(yuk.AsSpan(0), 123);
+        yuk[4] = 2;
+        BinaryPrimitives.WriteUInt16LittleEndian(yuk.AsSpan(5), 1500);
+        BinaryPrimitives.WriteUInt16LittleEndian(yuk.AsSpan(7), 1600);
         BinaryPrimitives.WriteUInt16LittleEndian(yuk.AsSpan(21), 1700);
-        BinaryPrimitives.WriteUInt32LittleEndian(yuk.AsSpan(16), 123);
-        yuk[20] = 2;
 
         var servo = MavlinkYuku.ServoOutputRawAyristir(yuk);
 
@@ -148,6 +148,109 @@ public sealed class MavlinkTestleri
         Assert.Equal(1700, servo.Pwm[8]);
         Assert.Equal(123u, servo.ZamanUs);
         Assert.Equal(2, servo.Port);
+    }
+
+    [Fact]
+    public void ServoOutputRaw_KisaYukte_KalanKanallarSifirKabulEdilir()
+    {
+        var yuk = new byte[7];
+        BinaryPrimitives.WriteUInt32LittleEndian(yuk.AsSpan(0), 456);
+        yuk[4] = 1;
+        BinaryPrimitives.WriteUInt16LittleEndian(yuk.AsSpan(5), 1550);
+
+        var servo = MavlinkYuku.ServoOutputRawAyristir(yuk);
+
+        Assert.NotNull(servo);
+        Assert.Equal(456u, servo.ZamanUs);
+        Assert.Equal(1, servo.Port);
+        Assert.Equal(1550, servo.Pwm[0]);
+        Assert.Equal(0, servo.Pwm[1]);
+        Assert.Equal(0, servo.Pwm[15]);
+    }
+
+    [Fact]
+    public void RcChannelsOverride_KullanilmayanKanallariYoksayar()
+    {
+        var yuk = MavlinkYuku.RcChannelsOverride(1, 2, [1600, 1700]);
+
+        Assert.Equal(18, yuk.Length);
+        Assert.Equal(1600, BinaryPrimitives.ReadUInt16LittleEndian(yuk.AsSpan(0)));
+        Assert.Equal(1700, BinaryPrimitives.ReadUInt16LittleEndian(yuk.AsSpan(2)));
+        for (var i = 2; i < 8; i++)
+        {
+            Assert.Equal(
+                ushort.MaxValue,
+                BinaryPrimitives.ReadUInt16LittleEndian(yuk.AsSpan(i * 2)));
+        }
+
+        Assert.Equal(1, yuk[16]);
+        Assert.Equal(2, yuk[17]);
+    }
+
+    [Fact]
+    public void SysStatus_VoltajVeAkimAyristirilir()
+    {
+        var yuk = new byte[31];
+        BinaryPrimitives.WriteUInt16LittleEndian(yuk.AsSpan(14), 16800);
+        BinaryPrimitives.WriteInt16LittleEndian(yuk.AsSpan(16), 1234);
+
+        var durum = MavlinkYuku.SysStatusAyristir(yuk);
+
+        Assert.NotNull(durum);
+        Assert.Equal(16.8, durum.VoltajV!.Value, 3);
+        Assert.Equal(12.34, durum.AkimA!.Value, 3);
+    }
+
+    [Fact]
+    public void SysStatus_KisaYukte_YalnizcaMevcutAlanlarOkunur()
+    {
+        var voltajli = new byte[16];
+        BinaryPrimitives.WriteUInt16LittleEndian(voltajli.AsSpan(14), 15000);
+
+        var durum = MavlinkYuku.SysStatusAyristir(voltajli);
+
+        Assert.NotNull(durum);
+        Assert.Equal(15.0, durum.VoltajV!.Value, 3);
+        Assert.Null(durum.AkimA);
+        Assert.Null(MavlinkYuku.SysStatusAyristir(new byte[12]));
+    }
+
+    [Fact]
+    public void BatteryStatus_HucreVeAkimAyristirilir()
+    {
+        var yuk = new byte[36];
+        for (var i = 0; i < 4; i++)
+        {
+            BinaryPrimitives.WriteUInt16LittleEndian(yuk.AsSpan(10 + i * 2), 4000);
+        }
+
+        BinaryPrimitives.WriteInt16LittleEndian(yuk.AsSpan(30), 1050);
+
+        var durum = MavlinkYuku.BatteryStatusAyristir(yuk);
+
+        Assert.NotNull(durum);
+        Assert.Equal(16.0, durum.VoltajV!.Value, 3);
+        Assert.Equal(10.5, durum.AkimA!.Value, 3);
+    }
+
+    [Fact]
+    public void BatteryStatus_KisaYukte_MevcutHucrelerOkunur()
+    {
+        var yuk = new byte[12];
+        BinaryPrimitives.WriteUInt16LittleEndian(yuk.AsSpan(10), 3700);
+
+        var durum = MavlinkYuku.BatteryStatusAyristir(yuk);
+
+        Assert.NotNull(durum);
+        Assert.Equal(3.7, durum.VoltajV!.Value, 3);
+        Assert.Null(durum.AkimA);
+    }
+
+    [Fact]
+    public void AckAciklamasi_TurkceSonucDondurur()
+    {
+        Assert.Contains("desteklenmiyor", MavlinkYuku.AckAciklamasi(MavlinkSabitleri.MavSonucDesteklenmiyor));
+        Assert.Contains("reddedildi", MavlinkYuku.AckAciklamasi(MavlinkSabitleri.MavSonucReddedildi));
     }
 
     [Fact]

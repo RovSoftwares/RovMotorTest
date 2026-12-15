@@ -354,6 +354,7 @@ public sealed class MotorTestServisi : IDisposable
                 _ => [1, 2]
             };
             _otomatikAktif = true;
+            _acilDurumNedeni = null;
             _saglik = new SaglikDegerlendirici(_ayarlar);
             _saglik.Sifirla(_otomatikMotorlar);
             _sonTick = simdi;
@@ -533,7 +534,7 @@ public sealed class MotorTestServisi : IDisposable
                 if (!acil)
                 {
                     Rampala(dtMs);
-                    SaglikOrnekle(dtMs);
+                    SaglikOrnekle(simdi, dtMs);
                     GonderimHazirla(simdi, ref gonderilecek);
 
                     var tamamlananRapor = OtomatikTestTamamlandiMi(simdi);
@@ -800,7 +801,7 @@ public sealed class MotorTestServisi : IDisposable
         }
     }
 
-    private void SaglikOrnekle(int dtMs)
+    private void SaglikOrnekle(DateTimeOffset simdi, int dtMs)
     {
         if (!_otomatikAktif || _saglik is null)
         {
@@ -814,7 +815,14 @@ public sealed class MotorTestServisi : IDisposable
                 continue;
             }
 
-            _sonTelemetri.TryGetValue(motorNo, out var telemetri);
+            MotorTelemetri? telemetri = null;
+            if (_sonTelemetri.TryGetValue(motorNo, out var sonTelemetri) &&
+                _sonTelemetriZamani.TryGetValue(motorNo, out var zaman) &&
+                (simdi - zaman).TotalMilliseconds <= _ayarlar.AktifTelemetriZamanAsimiMs)
+            {
+                telemetri = sonTelemetri;
+            }
+
             _saglik.OrnekEkle(motorNo, motor.Cikis, telemetri, dtMs);
         }
     }
@@ -935,6 +943,7 @@ public sealed class MotorTestServisi : IDisposable
         _sonGonderimAktif = false;
         _notrGonderildi = true;
         _sonKomutGonderim = simdi;
+        _acilDurumNedeni = null;
         acilNotr = true;
 
         if (_otomatikAktif)

@@ -9,6 +9,8 @@ namespace RovMotorTest.Infrastructure;
 
 public sealed class JetsonBaglantisi : IAracBaglantisi
 {
+    private const int SioUdpConnReset = -1744830452;
+
     private readonly object _kilit = new();
     private readonly object _gonderimKilit = new();
     private readonly object _tasimaKilit = new();
@@ -22,12 +24,21 @@ public sealed class JetsonBaglantisi : IAracBaglantisi
     private MavlinkAyristirici _ayristirici = new();
     private BaglantiDurumu _durum = BaglantiDurumu.Kopuk;
     private UdpClient? _udp;
+    private TcpClient? _tcp;
+    private NetworkStream? _tcpAkisi;
     private SerialPort? _seri;
     private IPEndPoint? _hedefUcNokta;
+    private IPEndPoint? _sonGelenUcNokta;
+    private bool _otomatikUcNoktaModu;
     private CancellationTokenSource? _iptal;
     private Task? _okumaGorevi;
     private bool _ciktiUs;
     private bool _ciktiAlindi;
+    private double? _bataryaVoltajV;
+    private double? _bataryaAkimA;
+    private int _algilananSistemId;
+    private int _algilananBilesenId;
+    private bool _aracArmli;
     private bool _aktifIstek;
     private bool _disposed;
     private byte _sira;
@@ -43,7 +54,12 @@ public sealed class JetsonBaglantisi : IAracBaglantisi
         _ayarlar.NormalizeEt();
     }
 
-    public string Ad => "Jetson MAVLink";
+    public string Ad => _ayarlar.BaglantiTuru switch
+    {
+        BaglantiTuru.Tcp => "Ethernet TCP MAVLink",
+        BaglantiTuru.Seri => "Seri MAVLink",
+        _ => "Ethernet UDP MAVLink"
+    };
 
     public BaglantiDurumu Durum
     {
@@ -56,11 +72,48 @@ public sealed class JetsonBaglantisi : IAracBaglantisi
         }
     }
 
+    public string? EtkinUcNoktaBilgisi
+    {
+        get
+        {
+            lock (_kilit)
+            {
+                var ucNokta = EtkinUdpUcNoktasiKilitli();
+                if (ucNokta is not null)
+                {
+                    return _algilananSistemId > 0
+                        ? $"{ucNokta} • SYS {_algilananSistemId}/{_algilananBilesenId}"
+                        : ucNokta.ToString();
+                }
+
+                if (_algilananSistemId > 0)
+                {
+                    return $"SYS {_algilananSistemId}/{_algilananBilesenId}";
+                }
+
+                return null;
+            }
+        }
+    }
+
+    public bool AracArmli
+    {
+        get
+        {
+            lock (_kilit)
+            {
+                return _aracArmli;
+            }
+        }
+    }
+
     public event EventHandler<BaglantiDurumu>? DurumDegisti;
 
     public event EventHandler<MotorTelemetri>? TelemetriGeldi;
 
     public event EventHandler<string>? HataOlustu;
+
+    public event EventHandler<string>? BilgiGeldi;
 
     public void Baslat()
     {
@@ -108,6 +161,7 @@ public sealed class JetsonBaglantisi : IAracBaglantisi
                 eski.IpAdresi != kopya.IpAdresi ||
                 eski.UdpPort != kopya.UdpPort ||
                 eski.UdpYerelPort != kopya.UdpYerelPort ||
+                eski.TcpPort != kopya.TcpPort ||
                 eski.ComPort != kopya.ComPort ||
                 eski.BaudRate != kopya.BaudRate;
             _ayarlar = kopya;
@@ -129,9 +183,12 @@ public sealed class JetsonBaglantisi : IAracBaglantisi
         }
 
         TestAyarlari ayarlar;
+        int hedefSistem;
+        int hedefBilesen;
         lock (_kilit)
         {
             ayarlar = _ayarlar;
+            (hedefSistem, hedefBilesen) = HedefKimliklerKilitli(ayarlar);
         }
 
         if (ayarlar.KomutYontemi == KomutYontemi.DoMotorTest)
@@ -145,8 +202,8 @@ public sealed class JetsonBaglantisi : IAracBaglantisi
                 }
 
                 var yuk = MavlinkYuku.DoMotorTest(
-                    ayarlar.HedefSistem,
-                    ayarlar.HedefBilesen,
+                    hedefSistem,
+                    hedefBilesen,
                     motor.MavlinkMotorNo,
                     komut.Yuzde);
                 CerceveGonder(MavlinkSabitleri.MesajCommandLong, yuk);
@@ -155,7 +212,33 @@ public sealed class JetsonBaglantisi : IAracBaglantisi
             return;
         }
 
+        if (ayarlar.KomutYontemi == KomutYontemi.DoMotorTestPwm)
+        {
+            foreach (var komut in komutlar)
+            {
+                var motor = ayarlar.Motorlar.FirstOrDefault(m => m.MotorNo == komut.MotorNo);
+                if (motor is null)
+                {
+                    continue;
+                }
+
+                var pwmUs = Math.Clamp(
+                    Math.Round(ayarlar.PwmNotrUs + (komut.Yuzde / 100.0) * ayarlar.PwmAralikUs),
+                    800,
+                    2200);
+                var yuk = MavlinkYuku.DoMotorTestPwm(
+                    hedefSistem,
+                    hedefBilesen,
+                    motor.MavlinkMotorNo,
+                    pwmUs);
+                CerceveGonder(MavlinkSabitleri.MesajCommandLong, yuk);
+            }
+
+            return;
+        }
+
         var pwm = new ushort[8];
+        Array.Fill(pwm, ushort.MaxValue);
         foreach (var komut in komutlar)
         {
             var motor = ayarlar.Motorlar.FirstOrDefault(m => m.MotorNo == komut.MotorNo);
@@ -168,7 +251,7 @@ public sealed class JetsonBaglantisi : IAracBaglantisi
             pwm[motor.RcKanal - 1] = (ushort)Math.Clamp(Math.Round(deger), 0, 65535);
         }
 
-        var rcYuk = MavlinkYuku.RcChannelsOverride(ayarlar.HedefSistem, ayarlar.HedefBilesen, pwm);
+        var rcYuk = MavlinkYuku.RcChannelsOverride(hedefSistem, hedefBilesen, pwm);
         CerceveGonder(MavlinkSabitleri.MesajRcChannelsOverride, rcYuk);
     }
 
@@ -180,9 +263,12 @@ public sealed class JetsonBaglantisi : IAracBaglantisi
         }
 
         TestAyarlari ayarlar;
+        int hedefSistem;
+        int hedefBilesen;
         lock (_kilit)
         {
             ayarlar = _ayarlar;
+            (hedefSistem, hedefBilesen) = HedefKimliklerKilitli(ayarlar);
         }
 
         var sifirlar = ayarlar.Motorlar
@@ -190,7 +276,13 @@ public sealed class JetsonBaglantisi : IAracBaglantisi
             .ToList();
         KomutGonder(sifirlar);
 
-        var disarm = MavlinkYuku.Disarm(ayarlar.HedefSistem, ayarlar.HedefBilesen);
+        if (ayarlar.KomutYontemi == KomutYontemi.RcKanallari)
+        {
+            var serbest = MavlinkYuku.RcChannelsRelease(hedefSistem, hedefBilesen);
+            CerceveGonder(MavlinkSabitleri.MesajRcChannelsOverride, serbest);
+        }
+
+        var disarm = MavlinkYuku.Disarm(hedefSistem, hedefBilesen);
         CerceveGonder(MavlinkSabitleri.MesajCommandLong, disarm);
     }
 
@@ -210,7 +302,7 @@ public sealed class JetsonBaglantisi : IAracBaglantisi
             ayarlar = _ayarlar;
             durum = _durum;
             aktif = _aktifIstek;
-            tasimaVar = _udp is not null || _seri is not null;
+            tasimaVar = _udp is not null || _tcp is not null || _seri is not null;
         }
 
         if (!aktif)
@@ -254,7 +346,7 @@ public sealed class JetsonBaglantisi : IAracBaglantisi
             (simdi - _sonBaglanmaDenemesi).TotalMilliseconds > ayarlar.HeartbeatZamanAsimiMs)
         {
             DurumAyarla(BaglantiDurumu.Kopuk);
-            HataYayinla("Jetson'dan heartbeat alınamadı; yeniden bağlanılacak.");
+            HataYayinla("Cihazdan heartbeat alınamadı; yeniden bağlanılacak.");
             TransportuKapat();
             lock (_kilit)
             {
@@ -299,6 +391,13 @@ public sealed class JetsonBaglantisi : IAracBaglantisi
             _sonAralikIstegi = DateTimeOffset.MinValue;
             _sonBaglanmaDenemesi = DateTimeOffset.UtcNow;
             _ciktiAlindi = false;
+            _bataryaVoltajV = null;
+            _bataryaAkimA = null;
+            _algilananSistemId = 0;
+            _algilananBilesenId = 0;
+            _aracArmli = false;
+            _sonGelenUcNokta = null;
+            _otomatikUcNoktaModu = false;
             Array.Clear(_sonCikti);
             Array.Clear(_escVar);
         }
@@ -309,17 +408,15 @@ public sealed class JetsonBaglantisi : IAracBaglantisi
         {
             if (ayarlar.BaglantiTuru == BaglantiTuru.Udp)
             {
-                var yerel = new IPEndPoint(IPAddress.Any, ayarlar.UdpYerelPort);
-                var udp = new UdpClient(yerel);
-                var hedef = new IPEndPoint(IPAddress.Parse(ayarlar.IpAdresi), ayarlar.UdpPort);
+                UdpBaglantisiAc(ayarlar);
+            }
+            else if (ayarlar.BaglantiTuru == BaglantiTuru.Tcp)
+            {
                 var iptal = new CancellationTokenSource();
-
                 lock (_tasimaKilit)
                 {
-                    _udp = udp;
-                    _hedefUcNokta = hedef;
                     _iptal = iptal;
-                    _okumaGorevi = Task.Run(() => UdpOkumaDongusu(udp, iptal.Token));
+                    _okumaGorevi = Task.Run(() => TcpBaglanVeOkuAsync(ayarlar, iptal.Token));
                 }
             }
             else
@@ -343,9 +440,9 @@ public sealed class JetsonBaglantisi : IAracBaglantisi
                     _iptal = iptal;
                     _okumaGorevi = Task.Run(() => SeriOkumaDongusu(seri, iptal.Token));
                 }
-            }
 
-            HeartbeatGonder(DateTimeOffset.UtcNow, zorla: true);
+                HeartbeatGonder(DateTimeOffset.UtcNow, zorla: true);
+            }
         }
         catch (Exception ex)
         {
@@ -355,17 +452,139 @@ public sealed class JetsonBaglantisi : IAracBaglantisi
         }
     }
 
+    private void UdpBaglantisiAc(TestAyarlari ayarlar)
+    {
+        var hamIp = ayarlar.IpAdresi.Trim();
+        var otomatikMod =
+            string.Equals(hamIp, "0.0.0.0", StringComparison.Ordinal) ||
+            string.Equals(hamIp, "255.255.255.255", StringComparison.Ordinal);
+
+        IPEndPoint? hedef = null;
+        if (!otomatikMod)
+        {
+            var ip = AgYardimcisi.AdresCozumleAsync(hamIp).GetAwaiter().GetResult()
+                     ?? throw new InvalidOperationException($"Hedef adres çözümlenemedi: {hamIp}");
+            hedef = new IPEndPoint(ip, ayarlar.UdpPort);
+        }
+        else if (string.Equals(hamIp, "255.255.255.255", StringComparison.Ordinal))
+        {
+            hedef = new IPEndPoint(IPAddress.Broadcast, ayarlar.UdpPort);
+        }
+
+        var udp = new UdpClient(AddressFamily.InterNetwork);
+        udp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+        udp.ExclusiveAddressUse = false;
+        udp.EnableBroadcast = true;
+        if (OperatingSystem.IsWindows())
+        {
+            try
+            {
+                udp.Client.IOControl((IOControlCode)SioUdpConnReset, new byte[] { 0, 0, 0, 0 }, null);
+            }
+            catch
+            {
+            }
+        }
+
+        udp.Client.Bind(new IPEndPoint(IPAddress.Any, ayarlar.UdpYerelPort));
+        var iptal = new CancellationTokenSource();
+
+        lock (_kilit)
+        {
+            _otomatikUcNoktaModu = otomatikMod;
+        }
+
+        lock (_tasimaKilit)
+        {
+            _udp = udp;
+            _hedefUcNokta = hedef;
+            _iptal = iptal;
+            _okumaGorevi = Task.Run(() => UdpOkumaDongusu(udp, iptal.Token));
+        }
+
+        HeartbeatGonder(DateTimeOffset.UtcNow, zorla: true);
+    }
+
+    private async Task TcpBaglanVeOkuAsync(TestAyarlari ayarlar, CancellationToken token)
+    {
+        TcpClient? tcp = null;
+        try
+        {
+            var adres = await AgYardimcisi.AdresCozumleAsync(ayarlar.IpAdresi, token).ConfigureAwait(false);
+            if (adres is null)
+            {
+                throw new InvalidOperationException($"TCP hedef adresi çözümlenemedi: {ayarlar.IpAdresi}");
+            }
+
+            tcp = new TcpClient { NoDelay = true };
+            using var baglanIptal = CancellationTokenSource.CreateLinkedTokenSource(token);
+            baglanIptal.CancelAfter(Math.Min(ayarlar.HeartbeatZamanAsimiMs, 3000));
+            await tcp.ConnectAsync(adres, ayarlar.TcpPort, baglanIptal.Token).ConfigureAwait(false);
+
+            var akis = tcp.GetStream();
+            lock (_tasimaKilit)
+            {
+                if (token.IsCancellationRequested || _disposed)
+                {
+                    tcp.Dispose();
+                    return;
+                }
+
+                _tcp = tcp;
+                _tcpAkisi = akis;
+            }
+
+            HeartbeatGonder(DateTimeOffset.UtcNow, zorla: true);
+
+            var tampon = new byte[4096];
+            while (!token.IsCancellationRequested)
+            {
+                var okunan = await akis.ReadAsync(tampon.AsMemory(), token).ConfigureAwait(false);
+                if (okunan <= 0)
+                {
+                    throw new IOException("Uzak cihaz TCP bağlantısını kapattı.");
+                }
+
+                VeriyiIsle(tampon.AsSpan(0, okunan), null);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            tcp?.Dispose();
+        }
+        catch (ObjectDisposedException)
+        {
+            tcp?.Dispose();
+        }
+        catch (Exception ex)
+        {
+            tcp?.Dispose();
+            if (!token.IsCancellationRequested && !_disposed)
+            {
+                DurumAyarla(BaglantiDurumu.Kopuk);
+                HataYayinla($"TCP bağlantı/okuma hatası: {ex.Message}");
+                TransportuKapat();
+            }
+        }
+    }
+
     private void TransportuKapat()
     {
         UdpClient? udp;
+        TcpClient? tcp;
+        NetworkStream? tcpAkisi;
         SerialPort? seri;
         CancellationTokenSource? iptal;
         lock (_tasimaKilit)
         {
             udp = _udp;
+            tcp = _tcp;
+            tcpAkisi = _tcpAkisi;
             seri = _seri;
             iptal = _iptal;
             _udp = null;
+            _tcp = null;
+            _tcpAkisi = null;
             _seri = null;
             _iptal = null;
             _hedefUcNokta = null;
@@ -383,6 +602,22 @@ public sealed class JetsonBaglantisi : IAracBaglantisi
         try
         {
             udp?.Dispose();
+        }
+        catch
+        {
+        }
+
+        try
+        {
+            tcpAkisi?.Dispose();
+        }
+        catch
+        {
+        }
+
+        try
+        {
+            tcp?.Dispose();
         }
         catch
         {
@@ -411,8 +646,19 @@ public sealed class JetsonBaglantisi : IAracBaglantisi
         {
             while (!token.IsCancellationRequested)
             {
-                var sonuc = await udp.ReceiveAsync(token).ConfigureAwait(false);
-                VeriyiIsle(sonuc.Buffer);
+                try
+                {
+                    var sonuc = await udp.ReceiveAsync(token).ConfigureAwait(false);
+                    VeriyiIsle(sonuc.Buffer, sonuc.RemoteEndPoint);
+                }
+                catch (SocketException ex) when (
+                    ex.SocketErrorCode is SocketError.ConnectionReset or SocketError.TimedOut or SocketError.Interrupted)
+                {
+                    if (token.IsCancellationRequested || _disposed)
+                    {
+                        break;
+                    }
+                }
             }
         }
         catch (OperationCanceledException)
@@ -444,7 +690,7 @@ public sealed class JetsonBaglantisi : IAracBaglantisi
                     var okunan = seri.Read(tampon, 0, tampon.Length);
                     if (okunan > 0)
                     {
-                        VeriyiIsle(tampon.AsSpan(0, okunan));
+                        VeriyiIsle(tampon.AsSpan(0, okunan), null);
                     }
                 }
                 catch (TimeoutException)
@@ -463,7 +709,7 @@ public sealed class JetsonBaglantisi : IAracBaglantisi
         }
     }
 
-    private void VeriyiIsle(ReadOnlySpan<byte> veri)
+    private void VeriyiIsle(ReadOnlySpan<byte> veri, IPEndPoint? kaynakUcNokta)
     {
         if (_disposed)
         {
@@ -478,18 +724,38 @@ public sealed class JetsonBaglantisi : IAracBaglantisi
 
         foreach (var cerceve in cerceveler)
         {
-            CerceveIsle(cerceve);
+            CerceveIsle(cerceve, kaynakUcNokta);
         }
     }
 
-    private void CerceveIsle(MavlinkCerceve cerceve)
+    private void CerceveIsle(MavlinkCerceve cerceve, IPEndPoint? kaynakUcNokta)
     {
         switch (cerceve.MesajId)
         {
             case MavlinkSabitleri.MesajHeartbeat:
-                if (cerceve.SistemId != MavlinkSabitleri.GcsSistemId)
+                var hb = MavlinkYuku.HeartbeatAyristir(cerceve.Yuk);
+                if (cerceve.SistemId != MavlinkSabitleri.GcsSistemId &&
+                    hb?.AracTuru != MavlinkSabitleri.MavTypeGcs)
                 {
-                    HeartbeatAlindi();
+                    HeartbeatAlindi(cerceve, hb, kaynakUcNokta);
+                }
+
+                break;
+
+            case MavlinkSabitleri.MesajSysStatus:
+                var sys = MavlinkYuku.SysStatusAyristir(cerceve.Yuk);
+                if (sys is not null)
+                {
+                    BataryaGuncelle(sys);
+                }
+
+                break;
+
+            case MavlinkSabitleri.MesajBatteryStatus:
+                var bat = MavlinkYuku.BatteryStatusAyristir(cerceve.Yuk);
+                if (bat is not null)
+                {
+                    BataryaGuncelle(bat);
                 }
 
                 break;
@@ -532,15 +798,68 @@ public sealed class JetsonBaglantisi : IAracBaglantisi
                 }
 
                 break;
+
+            case MavlinkSabitleri.MesajEscTelemetry1To4:
+                var escTelemetri = MavlinkYuku.EscTelemetry1To4Ayristir(cerceve.Yuk);
+                if (escTelemetri is not null)
+                {
+                    EscTelemetriGuncelle(escTelemetri);
+                }
+
+                break;
+
+            case MavlinkSabitleri.MesajCommandAck:
+                var ack = MavlinkYuku.CommandAckAyristir(cerceve.Yuk);
+                if (ack.Komut != 0 &&
+                    ack.Sonuc is not MavlinkSabitleri.MavSonucKabulEdildi and not MavlinkSabitleri.MavSonucDevamEdiyor)
+                {
+                    CommandAckIsle(ack.Komut, ack.Sonuc);
+                }
+
+                break;
+
+            case MavlinkSabitleri.MesajStatustext:
+                var status = MavlinkYuku.StatustextAyristir(cerceve.Yuk);
+                if (status is not null)
+                {
+                    BilgiYayinla($"[Araç] {status.Metin}");
+                }
+
+                break;
         }
     }
 
-    private void HeartbeatAlindi()
+    private void HeartbeatAlindi(MavlinkCerceve cerceve, HeartbeatBilgisi? hb, IPEndPoint? kaynakUcNokta)
     {
         var yeniDurum = false;
+        string? kesifBilgisi = null;
+
         lock (_kilit)
         {
             _sonHeartbeatZamani = DateTimeOffset.UtcNow;
+
+            if (hb is not null)
+            {
+                _aracArmli = hb.Armli;
+            }
+
+            var otopilotMu = hb is not null && hb.Otopilot != MavlinkSabitleri.MavAutopilotInvalid;
+            if (_algilananSistemId == 0 || otopilotMu)
+            {
+                _algilananSistemId = cerceve.SistemId;
+                _algilananBilesenId = cerceve.BilesenId;
+            }
+
+            if (kaynakUcNokta is not null)
+            {
+                var ilkKesif = _sonGelenUcNokta is null || !_sonGelenUcNokta.Equals(kaynakUcNokta);
+                _sonGelenUcNokta = kaynakUcNokta;
+                if (ilkKesif)
+                {
+                    kesifBilgisi = $"Ethernet MAVLink cihazı algılandı: {kaynakUcNokta} (SYS {cerceve.SistemId}/COMP {cerceve.BilesenId})";
+                }
+            }
+
             if (_durum != BaglantiDurumu.Bagli)
             {
                 _durum = BaglantiDurumu.Bagli;
@@ -549,9 +868,41 @@ public sealed class JetsonBaglantisi : IAracBaglantisi
             }
         }
 
+        if (kesifBilgisi is not null)
+        {
+            BilgiYayinla(kesifBilgisi);
+        }
+
         if (yeniDurum)
         {
             DurumDegisti?.Invoke(this, BaglantiDurumu.Bagli);
+        }
+    }
+
+    private void BataryaGuncelle(BataryaDurumu batarya)
+    {
+        List<MotorTelemetri>? yayin = null;
+        lock (_kilit)
+        {
+            if (batarya.VoltajV is double v)
+            {
+                _bataryaVoltajV = v;
+            }
+
+            if (batarya.AkimA is double a)
+            {
+                _bataryaAkimA = a;
+            }
+
+            if (!_ciktiAlindi)
+            {
+                yayin = TelemetriOlusturKilitli();
+            }
+        }
+
+        if (yayin is { Count: > 0 })
+        {
+            Yayinla(yayin);
         }
     }
 
@@ -604,10 +955,41 @@ public sealed class JetsonBaglantisi : IAracBaglantisi
         }
     }
 
+    private void EscTelemetriGuncelle(EscTelemetri1To4 esc)
+    {
+        List<MotorTelemetri>? yayin = null;
+        lock (_kilit)
+        {
+            for (var i = 0; i < 4; i++)
+            {
+                if (esc.Rpm[i] is null && esc.VoltajV[i] is null && esc.AkimA[i] is null)
+                {
+                    continue;
+                }
+
+                _escVar[i] = true;
+                _escRpm[i] = esc.Rpm[i] ?? _escRpm[i];
+                _escVoltaj[i] = (float)(esc.VoltajV[i] ?? _escVoltaj[i]);
+                _escAkim[i] = (float)(esc.AkimA[i] ?? _escAkim[i]);
+            }
+
+            if (!_ciktiAlindi)
+            {
+                yayin = TelemetriOlusturKilitli();
+            }
+        }
+
+        if (yayin is not null)
+        {
+            Yayinla(yayin);
+        }
+    }
+
     private List<MotorTelemetri> TelemetriOlusturKilitli()
     {
         var liste = new List<MotorTelemetri>();
         var zaman = DateTimeOffset.UtcNow;
+        var gecici = new List<GeciciTelemetri>();
 
         foreach (var motor in _ayarlar.Motorlar.OrderBy(m => m.MotorNo))
         {
@@ -631,7 +1013,7 @@ public sealed class JetsonBaglantisi : IAracBaglantisi
 
             double? rpm = null;
             double? voltaj = null;
-            double? akim = null;
+            double? escAkim = null;
             if (motor.EscIndex >= 0 && motor.EscIndex < _escVar.Length && _escVar[motor.EscIndex])
             {
                 rpm = _escRpm[motor.EscIndex];
@@ -642,19 +1024,60 @@ public sealed class JetsonBaglantisi : IAracBaglantisi
 
                 if (_escAkim[motor.EscIndex] >= 0)
                 {
-                    akim = _escAkim[motor.EscIndex];
+                    escAkim = _escAkim[motor.EscIndex];
                 }
             }
 
-            if (pwm is null && rpm is null && voltaj is null && akim is null)
+            var agirlik = pwm is double pwmDegeri
+                ? Math.Abs(pwmDegeri - _ayarlar.PwmNotrUs)
+                : 0;
+            gecici.Add(new GeciciTelemetri(motor.MotorNo, pwm, rpm, voltaj, escAkim, agirlik));
+        }
+
+        var escAkimlari = gecici.Select(g => g.EscAkim).ToArray();
+        var agirliklar = gecici.Select(g => g.Agirlik).ToArray();
+        var akimlar = AkimPaylastirici.Paylastir(_bataryaAkimA, escAkimlari, agirliklar);
+
+        for (var i = 0; i < gecici.Count; i++)
+        {
+            var veri = gecici[i];
+            var voltaj = veri.Voltaj ?? _bataryaVoltajV;
+            var akim = akimlar[i];
+
+            if (veri.Pwm is null && veri.Rpm is null && voltaj is null && akim is null)
             {
                 continue;
             }
 
-            liste.Add(new MotorTelemetri(motor.MotorNo, pwm, rpm, akim, voltaj, zaman));
+            liste.Add(new MotorTelemetri(veri.MotorNo, veri.Pwm, veri.Rpm, akim, voltaj, zaman));
         }
 
         return liste;
+    }
+
+    private void CommandAckIsle(ushort komut, byte sonuc)
+    {
+        var aciklama = MavlinkYuku.AckAciklamasi(sonuc);
+        if (komut == MavlinkSabitleri.KomutDoMotorTest)
+        {
+            HataYayinla(
+                $"Araç motor test komutunu reddetti: {aciklama} (COMMAND_ACK={sonuc}).");
+            return;
+        }
+
+        BilgiYayinla(
+            $"Araç {KomutAdi(komut)} komutunu reddetti: {aciklama} (COMMAND_ACK={sonuc}).");
+    }
+
+    private static string KomutAdi(ushort komut)
+    {
+        return komut switch
+        {
+            MavlinkSabitleri.KomutDoMotorTest => "DO_MOTOR_TEST",
+            MavlinkSabitleri.KomutComponentArmDisarm => "ARM/DISARM",
+            MavlinkSabitleri.KomutSetMessageInterval => "SET_MESSAGE_INTERVAL",
+            _ => $"#{komut}"
+        };
     }
 
     private void Yayinla(List<MotorTelemetri> telemetriler)
@@ -702,32 +1125,35 @@ public sealed class JetsonBaglantisi : IAracBaglantisi
         _sonAralikIstegi = simdi;
 
         TestAyarlari ayarlar;
+        int hedefSistem;
+        int hedefBilesen;
         lock (_kilit)
         {
             ayarlar = _ayarlar;
+            (hedefSistem, hedefBilesen) = HedefKimliklerKilitli(ayarlar);
         }
 
         CerceveGonder(
             MavlinkSabitleri.MesajCommandLong,
-            MavlinkYuku.SetMessageInterval(
-                ayarlar.HedefSistem,
-                ayarlar.HedefBilesen,
-                MavlinkSabitleri.MesajServoOutputRaw,
-                100_000));
+            MavlinkYuku.SetMessageInterval(hedefSistem, hedefBilesen, MavlinkSabitleri.MesajServoOutputRaw, 100_000));
         CerceveGonder(
             MavlinkSabitleri.MesajCommandLong,
-            MavlinkYuku.SetMessageInterval(
-                ayarlar.HedefSistem,
-                ayarlar.HedefBilesen,
-                MavlinkSabitleri.MesajEscStatus,
-                200_000));
+            MavlinkYuku.SetMessageInterval(hedefSistem, hedefBilesen, MavlinkSabitleri.MesajSysStatus, 200_000));
         CerceveGonder(
             MavlinkSabitleri.MesajCommandLong,
-            MavlinkYuku.SetMessageInterval(
-                ayarlar.HedefSistem,
-                ayarlar.HedefBilesen,
-                MavlinkSabitleri.MesajActuatorOutputStatus,
-                100_000));
+            MavlinkYuku.SetMessageInterval(hedefSistem, hedefBilesen, MavlinkSabitleri.MesajBatteryStatus, 250_000));
+        CerceveGonder(
+            MavlinkSabitleri.MesajCommandLong,
+            MavlinkYuku.SetMessageInterval(hedefSistem, hedefBilesen, MavlinkSabitleri.MesajEscStatus, 200_000));
+        CerceveGonder(
+            MavlinkSabitleri.MesajCommandLong,
+            MavlinkYuku.SetMessageInterval(hedefSistem, hedefBilesen, MavlinkSabitleri.MesajEscTelemetry1To4, 200_000));
+        CerceveGonder(
+            MavlinkSabitleri.MesajCommandLong,
+            MavlinkYuku.SetMessageInterval(hedefSistem, hedefBilesen, MavlinkSabitleri.MesajActuatorOutputStatus, 100_000));
+        CerceveGonder(
+            MavlinkSabitleri.MesajRequestDataStream,
+            MavlinkYuku.RequestDataStream(hedefSistem, hedefBilesen, 0, 10, 1));
     }
 
     private void CerceveGonder(uint mesajId, byte[] yuk)
@@ -755,18 +1181,60 @@ public sealed class JetsonBaglantisi : IAracBaglantisi
     {
         var cerceve = MavlinkCodec.CerceveOlustur(mesajId, yuk, ref _sira);
         UdpClient? udp;
+        NetworkStream? tcpAkisi;
         SerialPort? seri;
         IPEndPoint? hedef;
+        IPEndPoint? gelen;
+        bool otomatikMod;
+
+        lock (_kilit)
+        {
+            otomatikMod = _otomatikUcNoktaModu;
+            gelen = _sonGelenUcNokta;
+        }
+
         lock (_tasimaKilit)
         {
             udp = _udp;
+            tcpAkisi = _tcpAkisi;
             seri = _seri;
             hedef = _hedefUcNokta;
         }
 
-        if (udp is not null && hedef is not null)
+        if (udp is not null)
         {
-            udp.Send(cerceve, cerceve.Length, hedef);
+            if (otomatikMod)
+            {
+                if (gelen is not null)
+                {
+                    udp.Send(cerceve, cerceve.Length, gelen);
+                }
+                else if (hedef is not null)
+                {
+                    udp.Send(cerceve, cerceve.Length, hedef);
+                }
+
+                return;
+            }
+
+            if (hedef is not null)
+            {
+                udp.Send(cerceve, cerceve.Length, hedef);
+            }
+
+            if (gelen is not null &&
+                (hedef is null || (gelen.Address.Equals(hedef.Address) && gelen.Port != hedef.Port)))
+            {
+                udp.Send(cerceve, cerceve.Length, gelen);
+            }
+
+            return;
+        }
+
+        if (tcpAkisi is not null)
+        {
+            tcpAkisi.Write(cerceve, 0, cerceve.Length);
+            tcpAkisi.Flush();
             return;
         }
 
@@ -775,6 +1243,38 @@ public sealed class JetsonBaglantisi : IAracBaglantisi
             seri.BaseStream.Write(cerceve, 0, cerceve.Length);
             seri.BaseStream.Flush();
         }
+    }
+
+    private IPEndPoint? EtkinUdpUcNoktasiKilitli()
+    {
+        if (_otomatikUcNoktaModu && _sonGelenUcNokta is not null)
+        {
+            return _sonGelenUcNokta;
+        }
+
+        if (_sonGelenUcNokta is not null &&
+            _hedefUcNokta is not null &&
+            _sonGelenUcNokta.Address.Equals(_hedefUcNokta.Address))
+        {
+            return _sonGelenUcNokta;
+        }
+
+        return _hedefUcNokta;
+    }
+
+    private (int SistemId, int BilesenId) HedefKimliklerKilitli(TestAyarlari ayarlar)
+    {
+        var sys = ayarlar.HedefSistem > 0
+            ? ayarlar.HedefSistem
+            : _algilananSistemId > 0
+                ? _algilananSistemId
+                : 1;
+        var comp = ayarlar.HedefBilesen > 0
+            ? ayarlar.HedefBilesen
+            : _algilananBilesenId > 0
+                ? _algilananBilesenId
+                : 1;
+        return (sys, comp);
     }
 
     private void GonderimHatasi(Exception ex)
@@ -817,6 +1317,16 @@ public sealed class JetsonBaglantisi : IAracBaglantisi
         }
     }
 
+    private void BilgiYayinla(string mesaj)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        BilgiGeldi?.Invoke(this, mesaj);
+    }
+
     private void DurumAyarla(BaglantiDurumu yeniDurum)
     {
         var degisti = false;
@@ -834,4 +1344,12 @@ public sealed class JetsonBaglantisi : IAracBaglantisi
             DurumDegisti?.Invoke(this, yeniDurum);
         }
     }
+
+    private sealed record GeciciTelemetri(
+        int MotorNo,
+        double? Pwm,
+        double? Rpm,
+        double? Voltaj,
+        double? EscAkim,
+        double Agirlik);
 }

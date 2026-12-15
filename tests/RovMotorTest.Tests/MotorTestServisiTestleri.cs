@@ -176,6 +176,79 @@ public sealed class MotorTestServisiTestleri
     }
 
     [Fact]
+    public void OtomatikTest_TersYonArizasinda_FailRaporuUretir()
+    {
+        var ayarlar = new TestAyarlari();
+        ayarlar.OtomatikTest.Adimlar =
+        [
+            new TestAdimi { HedefYuzde = 0, SureMs = 200 },
+            new TestAdimi { HedefYuzde = 50, SureMs = 3000 },
+            new TestAdimi { HedefYuzde = 0, SureMs = 200 }
+        ];
+        var (servis, arac, saat, _, raporlar) = TestKurulum.Hazirla(ayarlar);
+        using var _servis = servis;
+        arac.ArizaAyarla(1, SimulasyonAriza.TersYon);
+        servis.Baslat();
+        servis.Tick();
+
+        Assert.True(servis.OtomatikTestiBaslat(TestKapsami.IkiMotor));
+
+        for (var i = 0; i < 300 && raporlar.Count == 0; i++)
+        {
+            saat.Ilerlet(50);
+            servis.Tick();
+        }
+
+        var rapor = Assert.Single(raporlar);
+        Assert.False(rapor.Gecti);
+        Assert.True(rapor.Tamamlandi);
+
+        var motor1 = rapor.Motorlar.Single(m => m.MotorNo == 1);
+        var motor2 = rapor.Motorlar.Single(m => m.MotorNo == 2);
+        Assert.False(motor1.Gecti);
+        Assert.True(motor1.TersYonTespitEdildi);
+        Assert.Contains(motor1.Nedenler, n => n.Contains("Ters dönüş"));
+        Assert.True(motor2.Gecti);
+    }
+
+    [Fact]
+    public void OtomatikTest_EskiTelemetri_SaglikOrneklerineGirmez()
+    {
+        var ayarlar = new TestAyarlari();
+        ayarlar.OtomatikTest.Adimlar =
+        [
+            new TestAdimi { HedefYuzde = 0, SureMs = 500 }
+        ];
+        var saat = new SahteSaat();
+        var sim = new SimulasyonAraci(ayarlar);
+        using var arac = new EskiTelemetriAraci(sim, TimeSpan.FromSeconds(5));
+        using var servis = new MotorTestServisi(arac, new BosLoglayici(), ayarlar, saat.Oku);
+        var raporlar = new List<SaglikRaporu>();
+        servis.RaporHazir += (_, rapor) => raporlar.Add(rapor);
+        servis.Baslat();
+        servis.Tick();
+
+        Assert.True(servis.OtomatikTestiBaslat(TestKapsami.IkiMotor));
+
+        for (var i = 0; i < 100 && raporlar.Count == 0; i++)
+        {
+            saat.Ilerlet(50);
+            servis.Tick();
+        }
+
+        var rapor = Assert.Single(raporlar);
+        Assert.Equal(2, rapor.Motorlar.Count);
+        Assert.All(rapor.Motorlar, motor =>
+        {
+            Assert.False(motor.Gecti);
+            Assert.False(motor.TelemetriAlindi);
+            Assert.Equal(0, motor.TelemetriOrnekSayisi);
+            Assert.False(motor.PwmVerisiVar);
+            Assert.Contains(motor.Nedenler, n => n.Contains("Telemetri yanıtı yok"));
+        });
+    }
+
+    [Fact]
     public void AcilDurdurma_Sonrasi_KilitSuresi_Beklenir()
     {
         var (servis, _, saat, _, _) = TestKurulum.Hazirla();

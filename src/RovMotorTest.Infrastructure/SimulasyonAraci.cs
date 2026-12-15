@@ -9,7 +9,8 @@ public enum SimulasyonAriza
     Stall,
     AkimAsimi,
     TelemetriYok,
-    DusukVoltaj
+    DusukVoltaj,
+    TersYon
 }
 
 public sealed class SimulasyonAraci : IAracBaglantisi
@@ -20,6 +21,8 @@ public sealed class SimulasyonAraci : IAracBaglantisi
     private readonly Dictionary<int, SimulasyonAriza> _arizalar = new();
     private readonly Dictionary<int, double> _komutlar = new();
     private readonly Dictionary<int, double> _cikislar = new();
+    private readonly Dictionary<int, double> _anlikRpm = new();
+    private readonly Dictionary<int, double> _anlikAkim = new();
     private TestAyarlari _ayarlar;
     private BaglantiDurumu _durum = BaglantiDurumu.Kopuk;
     private DateTimeOffset _simdi = DateTimeOffset.MinValue;
@@ -316,7 +319,13 @@ public sealed class SimulasyonAraci : IAracBaglantisi
                 return;
             }
 
+            var dtSn = _sonTelemetriZamani.HasValue
+                ? Math.Clamp((simdi - _sonTelemetriZamani.Value).TotalSeconds, 0.02, 0.5)
+                : 0.1;
             _sonTelemetriZamani = simdi;
+
+            var gecici = new List<(int MotorNo, double Pwm, double Rpm, double Akim)>();
+            var toplamAkim = 0.0;
 
             foreach (var motor in _ayarlar.Motorlar.OrderBy(m => m.MotorNo))
             {
@@ -332,9 +341,24 @@ public sealed class SimulasyonAraci : IAracBaglantisi
                 var komut = _komutlar.TryGetValue(motor.MotorNo, out var komutDeger) ? komutDeger : 0;
                 var frak = Math.Abs(komut) / 100.0;
                 var pwm = _ayarlar.PwmNotrUs + (komut / 100.0) * _ayarlar.PwmAralikUs;
-                var rpm = frak * 3500.0;
-                var akim = 0.3 + Math.Pow(frak, 1.2) * 18.0;
-                var voltaj = 16.6 - frak * 1.8;
+
+                // Gerçekçi ROV fırçasız itici tepkisi: ölü bant, geri itiş verim farkı (~%85) ve hidrodinamik atalet
+                var efektifFrak = frak < 0.04 ? 0.0 : frak;
+                var yon = Math.Sign(komut);
+                var maksRpm = yon < 0 ? 3200.0 : 3800.0;
+                var hedefRpm = yon * efektifFrak * maksRpm;
+                if (frak >= 0.1 && ariza == SimulasyonAriza.TersYon)
+                {
+                    hedefRpm = -hedefRpm;
+                }
+
+                var hedefAkim = 0.18 + Math.Pow(efektifFrak, 1.85) * 21.0;
+
+                var ataletKatsayisi = Math.Clamp(dtSn / 0.15, 0.15, 1.0);
+                var oncekiRpm = _anlikRpm.TryGetValue(motor.MotorNo, out var r0) ? r0 : 0;
+                var oncekiAkim = _anlikAkim.TryGetValue(motor.MotorNo, out var a0) ? a0 : 0.18;
+                var rpm = oncekiRpm + (hedefRpm - oncekiRpm) * ataletKatsayisi;
+                var akim = oncekiAkim + (hedefAkim - oncekiAkim) * ataletKatsayisi;
 
                 if (frak >= 0.1)
                 {
@@ -347,17 +371,34 @@ public sealed class SimulasyonAraci : IAracBaglantisi
                         case SimulasyonAriza.AkimAsimi:
                             akim = _ayarlar.MaksAkimA + 10.0;
                             break;
-                        case SimulasyonAriza.DusukVoltaj:
-                            voltaj = Math.Max(0, _ayarlar.MinVoltajV - 2.0);
-                            break;
                     }
                 }
 
+                _anlikRpm[motor.MotorNo] = rpm;
+                _anlikAkim[motor.MotorNo] = akim;
+                toplamAkim += akim;
+                gecici.Add((motor.MotorNo, pwm, rpm, akim));
+            }
+
+            // 4S LiPo akü modeli: toplam çekilen akıma göre gerçekçi voltaj çökmesi
+            var temelVoltaj = Math.Clamp(16.4 - toplamAkim * 0.045, 0, _ayarlar.MaksVoltajV);
+            foreach (var veri in gecici)
+            {
+                var ariza = _arizalar.TryGetValue(veri.MotorNo, out var ayarliAriza)
+                    ? ayarliAriza
+                    : SimulasyonAriza.Yok;
+                var komut = _komutlar.TryGetValue(veri.MotorNo, out var komutDeger) ? komutDeger : 0;
+                var voltaj = temelVoltaj;
+                if (Math.Abs(komut) >= 10.0 && ariza == SimulasyonAriza.DusukVoltaj)
+                {
+                    voltaj = Math.Max(0, _ayarlar.MinVoltajV - 2.0);
+                }
+
                 telemetriler.Add(new MotorTelemetri(
-                    motor.MotorNo,
-                    Math.Round(pwm, 1),
-                    Math.Round(rpm),
-                    Math.Round(akim, 2),
+                    veri.MotorNo,
+                    Math.Round(veri.Pwm, 1),
+                    Math.Round(veri.Rpm),
+                    Math.Round(veri.Akim, 2),
                     Math.Round(voltaj, 2),
                     simdi));
             }
@@ -396,6 +437,8 @@ public sealed class SimulasyonAraci : IAracBaglantisi
         {
             _komutlar.TryAdd(motor.MotorNo, 0);
             _cikislar.TryAdd(motor.MotorNo, 0);
+            _anlikRpm.TryAdd(motor.MotorNo, 0);
+            _anlikAkim.TryAdd(motor.MotorNo, 0.18);
             _arizalar.TryAdd(motor.MotorNo, SimulasyonAriza.Yok);
         }
     }

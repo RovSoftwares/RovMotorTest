@@ -1,4 +1,5 @@
 using RovMotorTest.Core;
+using RovMotorTest.Core.Modeller;
 
 namespace RovMotorTest.Tests;
 
@@ -87,5 +88,24 @@ public sealed class TestAyarlariTestleri
         var hatalar = ayarlar.Dogrula();
 
         Assert.Contains(hatalar, h => h.Contains("IP"));
+    }
+
+    [Fact]
+    public void NullOgeIcerenListeler_KopyalaVeNormalizeEtIleTemizlenir()
+    {
+        var ayarlar = new TestAyarlari();
+        ayarlar.Motorlar = [null!, ayarlar.Motorlar[0]];
+        ayarlar.OtomatikTest.Adimlar = [null!, new TestAdimi { HedefYuzde = 25, SureMs = 500 }];
+
+        Assert.NotEmpty(ayarlar.Dogrula());
+
+        var kopya = ayarlar.Kopyala();
+        kopya.NormalizeEt();
+
+        Assert.Equal(2, kopya.Motorlar.Count);
+        Assert.All(kopya.Motorlar, m => Assert.NotNull(m));
+        Assert.Single(kopya.OtomatikTest.Adimlar);
+        Assert.Equal(25, kopya.OtomatikTest.Adimlar[0].HedefYuzde);
+        Assert.Empty(kopya.Dogrula());
     }
 }

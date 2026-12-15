@@ -89,4 +89,35 @@ public sealed class SimulasyonAraciTestleri
         Assert.True(arac.DisarmEdildi);
         Assert.Equal([BaglantiDurumu.Bagli, BaglantiDurumu.Kopuk], durumlar);
     }
+
+    [Fact]
+    public void TersYonArizasi_RpmYonunuTersler()
+    {
+        var arac = new SimulasyonAraci();
+        var telemetriler = new List<MotorTelemetri>();
+        arac.TelemetriGeldi += (_, telemetri) => telemetriler.Add(telemetri);
+        arac.ArizaAyarla(1, SimulasyonAriza.TersYon);
+        arac.Baslat();
+        arac.Tick(Zaman);
+
+        arac.KomutGonder([new MotorKomutu(1, 50), new MotorKomutu(2, 50)]);
+        telemetriler.Clear();
+        arac.Tick(Zaman.AddMilliseconds(100));
+        arac.Tick(Zaman.AddMilliseconds(200));
+
+        var motor1 = telemetriler.Last(t => t.MotorNo == 1);
+        var motor2 = telemetriler.Last(t => t.MotorNo == 2);
+        Assert.True(motor1.Rpm < 0, $"Motor 1 RPM: {motor1.Rpm}");
+        Assert.True(motor2.Rpm > 0, $"Motor 2 RPM: {motor2.Rpm}");
+
+        arac.KomutGonder([new MotorKomutu(1, -50), new MotorKomutu(2, -50)]);
+        telemetriler.Clear();
+        arac.Tick(Zaman.AddMilliseconds(300));
+        arac.Tick(Zaman.AddMilliseconds(400));
+
+        motor1 = telemetriler.Last(t => t.MotorNo == 1);
+        motor2 = telemetriler.Last(t => t.MotorNo == 2);
+        Assert.True(motor1.Rpm > 0, $"Motor 1 RPM: {motor1.Rpm}");
+        Assert.True(motor2.Rpm < 0, $"Motor 2 RPM: {motor2.Rpm}");
+    }
 }
